@@ -754,3 +754,105 @@ func TestCreateFileConsumeAndQuota(t *testing.T) {
 		t.Fatalf("equal nonces: %v", err)
 	}
 }
+
+func sealNote(t *testing.T, s *Store, code string, flags byte, ttl int64) {
+	t.Helper()
+	idHash := sha256.Sum256([]byte(code))
+	tokenHash := sha256.Sum256(bytes.Repeat([]byte{0x55}, 32))
+	err := s.CreateSealed(context.Background(), idHash[:], sealedBlob(flags), bytes.Repeat([]byte{0x71}, 17), bytes.Repeat([]byte{0x34}, 12), tokenHash[:], ttl)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertCounts(t *testing.T, name string, got CreationCounts, total, hour, day, week, open, password int64) {
+	t.Helper()
+	if got != (CreationCounts{Total: total, OneHour: hour, OneDay: day, OneWeek: week, Open: open, Password: password}) {
+		t.Fatalf("%s: %+v", name, got)
+	}
+}
+
+func TestCreationStatsUseUTCDays(t *testing.T) {
+	s := newStore(t, 10, 100000)
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	empty, err := s.CreationStats(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.Today.Total != 0 || empty.ActiveNotes != 0 || empty.ActiveBytes != 0 || len(empty.Days) != 30 || empty.Days[0].Day != "2026-03-17" || empty.Days[29].Day != "2026-04-15" || empty.Days[29].Total != 0 {
+		t.Fatalf("empty stats: %+v", empty)
+	}
+
+	// 00:30 in UTC+2 is still April 15 in UTC. The bucket must follow UTC.
+	now = time.Date(2026, 4, 16, 0, 30, 0, 0, time.FixedZone("CEST", 2*3600))
+	sealNote(t, s, "aaaaaaaaaaaaaaaa", 0, 3600)
+	sealNote(t, s, "bbbbbbbbbbbbbbbb", 0, 3600)
+	sealNote(t, s, "cccccccccccccccc", 1, 86400)
+	sealNote(t, s, "dddddddddddddddd", 0, 604800)
+	now = time.Date(2026, 4, 10, 8, 0, 0, 0, time.UTC)
+	sealNote(t, s, "eeeeeeeeeeeeeeee", 1, 3600)
+	now = time.Date(2026, 3, 20, 8, 0, 0, 0, time.UTC)
+	sealNote(t, s, "ffffffffffffffff", 0, 86400)
+	now = time.Date(2026, 3, 1, 8, 0, 0, 0, time.UTC)
+	sealNote(t, s, "gggggggggggggggg", 1, 604800)
+
+	now = time.Date(2026, 4, 15, 23, 0, 0, 0, time.UTC)
+	stats, err := s.CreationStats(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCounts(t, "today", stats.Today, 4, 2, 1, 1, 3, 1)
+	assertCounts(t, "seven", stats.SevenDays, 5, 3, 1, 1, 3, 2)
+	assertCounts(t, "month", stats.Month, 5, 3, 1, 1, 3, 2)
+	assertCounts(t, "thirty", stats.ThirtyDays, 6, 3, 2, 1, 4, 2)
+	if stats.Days[29].Day != "2026-04-15" || stats.Days[29].Total != 4 || stats.Days[24].Day != "2026-04-10" || stats.Days[24].Total != 1 || stats.Days[3].Day != "2026-03-20" || stats.Days[3].Total != 1 {
+		t.Fatalf("days: %+v", stats.Days)
+	}
+	for _, day := range stats.Days {
+		if day.Day == "2026-03-01" {
+			t.Fatal("march 1 is outside the 30-day window")
+		}
+	}
+	// The April 10 and March notes are expired at the report instant. Creation counts stay.
+	if stats.ActiveNotes != 4 || stats.ActiveBytes != 4*17 {
+		t.Fatalf("active notes %d bytes %d", stats.ActiveNotes, stats.ActiveBytes)
+	}
+}
+
+func TestCreationStatsSurviveFailureConsumeAndCleanup(t *testing.T) {
+	s := newStore(t, 1, 100000)
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	sealNote(t, s, "hhhhhhhhhhhhhhhh", 0, 3600)
+	idHash := sha256.Sum256([]byte("iiiiiiiiiiiiiiii"))
+	tokenHash := sha256.Sum256(bytes.Repeat([]byte{0x55}, 32))
+	err := s.CreateSealed(context.Background(), idHash[:], sealedBlob(0), bytes.Repeat([]byte{0x71}, 17), bytes.Repeat([]byte{0x34}, 12), tokenHash[:], 3600)
+	if !errors.Is(err, ErrCapacity) {
+		t.Fatalf("capacity: %v", err)
+	}
+	if _, err := s.Create(context.Background(), make([]byte, 17), make([]byte, 12), tokenHash[:], 99); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid ttl: %v", err)
+	}
+	stats, err := s.CreationStats(context.Background())
+	if err != nil || stats.Today != (CreationCounts{Total: 1, OneHour: 1, Open: 1}) || stats.ActiveNotes != 1 {
+		t.Fatalf("after failures: %+v active %d err %v", stats.Today, stats.ActiveNotes, err)
+	}
+	token := bytes.Repeat([]byte{0x55}, 32)
+	if _, err := s.Consume(context.Background(), []byte("hhhhhhhhhhhhhhhh"), token, false); err != nil {
+		t.Fatal(err)
+	}
+	stats, err = s.CreationStats(context.Background())
+	if err != nil || stats.Today.Total != 1 || stats.ActiveNotes != 0 {
+		t.Fatalf("after consume: %+v active %d err %v", stats.Today, stats.ActiveNotes, err)
+	}
+	sealNote(t, s, "jjjjjjjjjjjjjjjj", 1, 3600)
+	now = now.Add(2 * time.Hour)
+	if _, err := s.Cleanup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stats, err = s.CreationStats(context.Background())
+	if err != nil || stats.Today != (CreationCounts{Total: 2, OneHour: 2, Open: 1, Password: 1}) || stats.ActiveNotes != 0 || stats.ActiveBytes != 0 {
+		t.Fatalf("after cleanup: %+v active %d bytes %d err %v", stats.Today, stats.ActiveNotes, stats.ActiveBytes, err)
+	}
+}

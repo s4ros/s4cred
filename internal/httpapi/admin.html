@@ -1,0 +1,108 @@
+{{define "login"}}<!doctype html>
+<html lang="{{.Lang}}" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>s4cred — {{.Text.Title}}</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="ambient ambient-one" aria-hidden="true"></div>
+  <div class="ambient ambient-two" aria-hidden="true"></div>
+  <div class="shell">
+    <header class="topbar">
+      <a class="brand" href="/admin"><span class="brand-mark" aria-hidden="true">✳</span><span>s4cred</span></a>
+      <nav class="settings" aria-label="Language">
+        <a class="lang-link" href="?lang=en" {{if eq .Lang "en"}}aria-current="page"{{end}}>English</a>
+        <a class="lang-link" href="?lang=pl" {{if eq .Lang "pl"}}aria-current="page"{{end}}>Polski</a>
+      </nav>
+    </header>
+    <main class="admin-main">
+      <div class="intro">
+        <p class="eyebrow"><span class="status-dot"></span><span>{{.Text.Title}}</span></p>
+        <h1>{{.Text.Title}}</h1>
+        <p class="lead">{{.Text.Lead}}</p>
+      </div>
+      <form class="card" method="post" action="/admin/login">
+        {{if .Error}}<p class="message error" role="alert">{{.Text.Error}}</p>{{end}}
+        <div class="field"><label for="username">{{.Text.Username}}</label><input id="username" name="username" autocomplete="username" required></div>
+        <div class="field"><label for="password">{{.Text.Password}}</label><input id="password" name="password" type="password" autocomplete="current-password" required></div>
+        <button class="primary" type="submit"><span>{{.Text.SignIn}}</span></button>
+      </form>
+    </main>
+  </div>
+</body>
+</html>{{end}}
+{{define "dashboard"}}<!doctype html>
+<html lang="{{.Lang}}" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>s4cred — {{.Text.DashboardTitle}}</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="ambient ambient-one" aria-hidden="true"></div>
+  <div class="ambient ambient-two" aria-hidden="true"></div>
+  <div class="shell">
+    <header class="topbar">
+      <a class="brand" href="/admin"><span class="brand-mark" aria-hidden="true">✳</span><span>s4cred</span></a>
+      <div class="admin-actions">
+        <nav class="settings" aria-label="Language">
+          <a class="lang-link" href="?lang=en" {{if eq .Lang "en"}}aria-current="page"{{end}}>English</a>
+          <a class="lang-link" href="?lang=pl" {{if eq .Lang "pl"}}aria-current="page"{{end}}>Polski</a>
+        </nav>
+        <form method="post" action="/admin/logout"><button class="secondary" type="submit">{{.Text.Logout}}</button></form>
+      </div>
+    </header>
+    <main class="admin-main">
+      <div class="intro">
+        <p class="eyebrow"><span class="status-dot"></span><span>{{.Text.Title}}</span></p>
+        <h1>{{.Text.DashboardTitle}}</h1>
+        <p class="lead">{{.Text.DashboardLead}}</p>
+      </div>
+      <section id="creation-stats" data-today="{{.Stats.Today.Total}}" data-today-open="{{.Stats.Today.Open}}" data-today-password="{{.Stats.Today.Password}}" data-active-notes="{{.Stats.ActiveNotes}}" data-active-bytes="{{.Stats.ActiveBytes}}">
+        <div class="stat-grid">
+          {{template "stat" (statArgs .Text .Text.Today .Stats.Today)}}
+          {{template "stat" (statArgs .Text .Text.Seven .Stats.SevenDays)}}
+          {{template "stat" (statArgs .Text .Text.Thirty .Stats.ThirtyDays)}}
+          {{template "stat" (statArgs .Text .Text.Month .Stats.Month)}}
+        </div>
+        <article class="card active-card">
+          <h2>{{.Text.Active}}</h2>
+          <ul class="stat-list">
+            <li>{{.Text.ActiveNotes}}: {{.Stats.ActiveNotes}}</li>
+            <li>{{.Text.ActiveBytes}}: {{.Stats.ActiveBytes}}</li>
+          </ul>
+        </article>
+        <div class="card daily-card">
+          <h2>{{.Text.Daily}}</h2>
+          <table class="day-table">
+            <tbody>
+            {{range .Stats.Days}}
+              <tr>
+                <th scope="row">{{.Day}}</th>
+                <td>{{.Total}}</td>
+                <td><meter min="0" max="{{$.Scale}}" value="{{.Total}}">{{.Total}}</meter></td>
+              </tr>
+            {{end}}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <p class="privacy"><span>{{.Text.UTCNote}}</span></p>
+    </main>
+  </div>
+</body>
+</html>{{end}}
+{{define "stat"}}<article class="card stat-card">
+  <h2>{{.Label}}</h2>
+  <p class="stat-value">{{.Counts.Total}}</p>
+  <ul class="stat-list">
+    <li>{{.Hour}}: {{.Counts.OneHour}}</li>
+    <li>{{.DayLabel}}: {{.Counts.OneDay}}</li>
+    <li>{{.Week}}: {{.Counts.OneWeek}}</li>
+    <li>{{.Open}}: {{.Counts.Open}}</li>
+    <li>{{.WithPassword}}: {{.Counts.Password}}</li>
+  </ul>
+</article>{{end}}

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,7 +51,7 @@ func setupIn(t *testing.T, count, size int64) (http.Handler, string) {
 		"index.html": &fstest.MapFile{Data: []byte("index")},
 		"app.js":     &fstest.MapFile{Data: []byte("script")},
 		"style.css":  &fstest.MapFile{Data: []byte("style")},
-	}), dir
+	}, AdminConfig{}), dir
 }
 
 func enc(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
@@ -403,7 +404,7 @@ func TestConcurrentCanceledConsumesDoNotDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = blobs.Close() })
-	h := New(s, blobs, origin, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("index")}})
+	h := New(s, blobs, origin, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("index")}}, AdminConfig{})
 	token := make([]byte, 32)
 	id := createNote(t, h, make([]byte, 17), make([]byte, 12), token, 3600)
 	other, err := sql.Open("sqlite", path)
@@ -466,7 +467,7 @@ func TestExpiredAndMissingHaveSameResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = blobs.Close() })
-	h := New(s, blobs, origin, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("index")}})
+	h := New(s, blobs, origin, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("index")}}, AdminConfig{})
 	token := make([]byte, 32)
 	id := createNote(t, h, make([]byte, 17), make([]byte, 12), token, 3600)
 	other, err := sql.Open("sqlite", path)
@@ -522,7 +523,7 @@ func TestShortLinkMaterialAndLegacyConsume(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = blobs.Close() })
-	h := New(db, blobs, origin, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("index")}})
+	h := New(db, blobs, origin, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("index")}}, AdminConfig{})
 	ciphertext, nonce, token := bytes.Repeat([]byte{0xa1}, 17), bytes.Repeat([]byte{0xb2}, 12), bytes.Repeat([]byte{0xc3}, 32)
 	code := "k7hm2pqx9vjw4nrt"
 	body := createBodyFor(t, code, ciphertext, nonce, token, 3600)
@@ -600,6 +601,179 @@ func TestShortLinkMaterialAndLegacyConsume(t *testing.T) {
 	if w := post(h, "/api/notes/"+legacyID+"/consume", `{"read_token":"`+enc(legacyToken)+`"}`); w.Code != 404 {
 		t.Fatalf("second legacy consume: %d", w.Code)
 	}
+}
+
+func TestAdminDisabledIsNotFound(t *testing.T) {
+	h := setup(t, 10, 10000)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/admin"},
+		{http.MethodGet, "/admin/login"},
+		{http.MethodPost, "/admin/login"},
+		{http.MethodPost, "/admin/logout"},
+	} {
+		w := request(h, tc.method, tc.path, "username=a&password=b", origin, "application/x-www-form-urlencoded")
+		if w.Code != http.StatusNotFound || w.Body.String() != "{\"error\":\"not_found\"}\n" {
+			t.Fatalf("%s %s: %d %s", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+}
+
+func setupAdmin(t *testing.T, originValue string) *Server {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "notes.db"), 10, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	blobs, err := blob.Open(filepath.Join(dir, "files"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+	return newServer(db, blobs, originValue, fstest.MapFS{
+		"index.html": &fstest.MapFile{Data: []byte("index")},
+		"app.js":     &fstest.MapFile{Data: []byte("script")},
+		"style.css":  &fstest.MapFile{Data: []byte("style")},
+	}, AdminConfig{Username: "operator", Password: "correct-horse-battery"})
+}
+
+func adminLogin(h http.Handler, originValue, user, pass string) *httptest.ResponseRecorder {
+	body := url.Values{"username": {user}, "password": {pass}}.Encode()
+	return request(h, http.MethodPost, "/admin/login", body, originValue, "application/x-www-form-urlencoded")
+}
+
+func withSession(h http.Handler, method, path, cookie string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, nil)
+	if cookie != "" {
+		req.AddCookie(&http.Cookie{Name: "s4cred_admin", Value: cookie})
+	}
+	if method == http.MethodPost {
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+func sessionCookie(w *httptest.ResponseRecorder) *http.Cookie {
+	for _, cookie := range w.Result().Cookies() {
+		if cookie.Name == "s4cred_admin" {
+			return cookie
+		}
+	}
+	return nil
+}
+
+func TestAdminLoginDashboardAndLockout(t *testing.T) {
+	srv := setupAdmin(t, origin)
+	current := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	srv.now = func() time.Time { return current }
+	h := http.Handler(srv)
+
+	if w := request(h, http.MethodGet, "/admin", "", "", ""); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/admin/login" {
+		t.Fatalf("anonymous dashboard: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	loginPage := request(h, http.MethodGet, "/admin/login", "", "", "")
+	if loginPage.Code != http.StatusOK || !strings.Contains(loginPage.Body.String(), "Sign in") || sessionCookie(loginPage) != nil || loginPage.Header().Get("Cache-Control") != "no-store" || loginPage.Header().Get("Referrer-Policy") != "same-origin" || !strings.Contains(loginPage.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Fatalf("login page: %d %s", loginPage.Code, loginPage.Body.String())
+	}
+	polish := request(h, http.MethodGet, "/admin/login?lang=pl", "", "", "")
+	if polish.Code != http.StatusOK || !strings.Contains(polish.Body.String(), "Zaloguj") {
+		t.Fatalf("polish login: %d %s", polish.Code, polish.Body.String())
+	}
+	if cookie := polish.Result().Cookies(); len(cookie) != 1 || cookie[0].Name != "s4cred_admin_lang" || cookie[0].Value != "pl" || cookie[0].Path != "/admin" {
+		t.Fatalf("language cookie: %+v", cookie)
+	}
+	if w := request(h, http.MethodPost, "/admin/login", "username=operator&password=correct-horse-battery", "", "application/x-www-form-urlencoded"); w.Code != http.StatusForbidden || sessionCookie(w) != nil {
+		t.Fatalf("missing origin: %d", w.Code)
+	}
+	if w := adminLogin(h, origin, "operator", "not-the-real-password"); w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "The username or password is incorrect.") || sessionCookie(w) != nil {
+		t.Fatalf("bad password: %d %s", w.Code, w.Body.String())
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader("username=operator&password=wrong-password-value"))
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Accept-Language", "pl-PL,en;q=0.8")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	polishFail := httptest.NewRecorder()
+	h.ServeHTTP(polishFail, req)
+	if polishFail.Code != http.StatusUnauthorized || !strings.Contains(polishFail.Body.String(), "Login lub hasło jest nieprawidłowe.") {
+		t.Fatalf("polish failure: %d %s", polishFail.Code, polishFail.Body.String())
+	}
+	for range 3 {
+		if w := adminLogin(h, origin, "operator", "still-wrong-password"); w.Code != http.StatusUnauthorized {
+			t.Fatalf("failure: %d", w.Code)
+		}
+	}
+	if w := adminLogin(h, origin, "operator", "correct-horse-battery"); w.Code != http.StatusUnauthorized || sessionCookie(w) != nil {
+		t.Fatalf("locked correct password: %d", w.Code)
+	}
+	current = current.Add(15 * time.Minute)
+	ok := adminLogin(h, origin, "operator", "correct-horse-battery")
+	cookie := sessionCookie(ok)
+	if ok.Code != http.StatusSeeOther || ok.Header().Get("Location") != "/admin" || cookie == nil || !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/admin" || cookie.Value == "" {
+		t.Fatalf("login: %d location %s cookie %+v", ok.Code, ok.Header().Get("Location"), cookie)
+	}
+	if w := withSession(h, http.MethodGet, "/admin/login", cookie.Value); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/admin" {
+		t.Fatalf("logged-in login page: %d %s", w.Code, w.Header().Get("Location"))
+	}
+
+	ciphertext := bytes.Repeat([]byte{0x5a}, 17)
+	nonce := bytes.Repeat([]byte{0xb2}, 12)
+	openToken := bytes.Repeat([]byte{0xc3}, 32)
+	openCode := nextCode()
+	if w := post(h, "/api/notes", noteBody(t, openCode, ciphertext, nonce, openToken, 3600, 0)); w.Code != http.StatusCreated {
+		t.Fatalf("open note: %d %s", w.Code, w.Body.String())
+	}
+	passToken := bytes.Repeat([]byte{0xd4}, 32)
+	passCode := nextCode()
+	if w := post(h, "/api/notes", noteBody(t, passCode, ciphertext, nonce, passToken, 604800, 1)); w.Code != http.StatusCreated {
+		t.Fatalf("password note: %d %s", w.Code, w.Body.String())
+	}
+	if w := post(h, "/api/notes/"+openCode+"/consume", `{"read_token":"`+enc(openToken)+`"}`); w.Code != http.StatusOK {
+		t.Fatalf("consume: %d %s", w.Code, w.Body.String())
+	}
+	page := withSession(h, http.MethodGet, "/admin", cookie.Value)
+	body := page.Body.String()
+	if page.Code != http.StatusOK || !strings.Contains(body, `id="creation-stats" data-today="2" data-today-open="1" data-today-password="1" data-active-notes="1" data-active-bytes="17"`) {
+		t.Fatalf("dashboard: %d %s", page.Code, body)
+	}
+	if strings.Contains(body, enc(ciphertext)) || strings.Contains(body, openCode) || strings.Contains(body, passCode) || strings.Contains(body, enc(openToken)) || strings.Contains(body, enc(passToken)) || strings.Contains(body, "link_secret") {
+		t.Fatal("dashboard exposed note material")
+	}
+	if w := withSession(h, http.MethodPost, "/admin/logout", cookie.Value); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/admin/login" || sessionCookie(w) == nil || sessionCookie(w).MaxAge >= 0 {
+		t.Fatalf("logout: %d %s cookie %+v", w.Code, w.Header().Get("Location"), sessionCookie(w))
+	}
+	if w := withSession(h, http.MethodGet, "/admin", cookie.Value); w.Code != http.StatusSeeOther {
+		t.Fatalf("session after logout: %d", w.Code)
+	}
+	if w := request(h, http.MethodGet, "/admin/missing", "", "", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown admin path: %d", w.Code)
+	}
+}
+
+func TestAdminCookieIsInsecureOnHTTP(t *testing.T) {
+	h := setupAdmin(t, "http://localhost:8080")
+	w := adminLogin(h, "http://localhost:8080", "operator", "correct-horse-battery")
+	cookie := sessionCookie(w)
+	if w.Code != http.StatusSeeOther || cookie == nil || cookie.Secure || !cookie.HttpOnly {
+		t.Fatalf("local cookie: %d %+v", w.Code, cookie)
+	}
+}
+
+func noteBody(t *testing.T, code string, ciphertext, nonce, token []byte, ttl int64, flags byte) string {
+	t.Helper()
+	hash := sha256.Sum256(token)
+	idHash := sha256.Sum256([]byte(code))
+	b, err := json.Marshal(map[string]any{
+		"ciphertext": enc(ciphertext), "nonce": enc(nonce), "ttl": ttl, "read_token_hash": enc(hash[:]),
+		"id_hash": enc(idHash[:]), "link_secret": enc(testSecret(flags)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func mapsClone(in map[string]any) map[string]any {

@@ -29,8 +29,18 @@ Set persistent environment values in your deployment environment or an operator-
 | `LISTEN_ADDR` | `:8080` | Application listen address inside the container. The Compose port mapping targets container port 8080; update it if the port changes. |
 | `MAX_ACTIVE_NOTES` | `10000` | Maximum number of unexpired notes. |
 | `MAX_ACTIVE_BYTES` | `1000000000` | Maximum total bytes of active ciphertext. |
+| `ADMIN_USERNAME` | empty | Operator login. Both admin variables must be set, or both left empty. |
+| `ADMIN_PASSWORD` | empty | Operator password, 16 to 256 printable ASCII characters. Spaces are allowed. |
 
-No user password, encryption key, or read token is configured as a server environment variable. The maximum plaintext text is **1,000,000 UTF-8 bytes**, not characters. The maximum plaintext file is **33,554,432 bytes**. Expiration options are one hour, 24 hours (default), or seven days.
+Note passwords, encryption keys, and read tokens are not server environment variables. The optional operator login is the only server credential. When both admin variables are empty, `/admin` responds as a missing route. Setting only one of them, a password shorter than 16 characters, or a value outside the length and character limits prevents the process from starting. The username is 1 to 128 printable ASCII characters without spaces. The maximum plaintext text is **1,000,000 UTF-8 bytes**, not characters. The maximum plaintext file is **33,554,432 bytes**. Expiration options are one hour, 24 hours (default), or seven days.
+
+## Admin dashboard
+
+`/admin` shows how many secrets were created. It does not list notes and it does not show ciphertext, identifiers, or sealed packages. Counts are kept in a separate SQLite table, `creation_daily`, and are updated in the same transaction as a successful create. Reading or deleting a note does not change them. Failed creates are not counted. There is no backfill: totals start when this version is deployed.
+
+Days are UTC calendar days. The page shows today, the last 7 days, the last 30 days, the current month, and a 30-day table. Each window is split by lifetime (1 hour, 24 hours, 7 days) and by whether the link has a password. A separate line shows how many notes are still unexpired and how many ciphertext bytes they use. File objects stay in the capacity quota and are not added to that byte line.
+
+The login is a username and password from the environment above. A session cookie, `s4cred_admin`, is `HttpOnly` and `SameSite=Strict`. It is `Secure` when `PUBLIC_ORIGIN` is HTTPS, and it ends when the browser closes or the process restarts. Five failed attempts from one direct TCP peer in 15 minutes are rejected with the same message as a wrong password. Behind the example proxies that peer is the proxy, so the limit is shared by everyone reaching it. The public pages do not link to `/admin`. The interface follows the browser language for English and Polish, and `?lang=en` or `?lang=pl` switches it.
 
 ## Operations
 

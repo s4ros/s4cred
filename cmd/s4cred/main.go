@@ -51,8 +51,11 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	server := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           httpapi.New(db, blobs, cfg.PublicOrigin, web.Files),
+		Addr: cfg.ListenAddr,
+		Handler: httpapi.New(db, blobs, cfg.PublicOrigin, web.Files, httpapi.AdminConfig{
+			Username: cfg.AdminUsername,
+			Password: cfg.AdminPassword,
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       120 * time.Second,
 		WriteTimeout:      120 * time.Second,

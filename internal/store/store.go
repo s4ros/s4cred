@@ -97,6 +97,13 @@ func open(path string, maxNotes, maxBytes int64, timeout time.Duration) (*Store,
 		CREATE TABLE IF NOT EXISTS deliveries (
 			file_id BLOB PRIMARY KEY NOT NULL,
 			delete_after INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS creation_daily (
+			day TEXT NOT NULL,
+			ttl INTEGER NOT NULL,
+			password_protected INTEGER NOT NULL,
+			count INTEGER NOT NULL,
+			PRIMARY KEY (day, ttl, password_protected)
 		);`)
 		if err != nil {
 			return err
@@ -282,6 +289,14 @@ func (s *Store) insert(ctx context.Context, idHash, tokenHash, ciphertext, nonce
 		}
 		return err
 	}
+	protected := 0
+	if len(linkSecret) >= 2 && linkSecret[1] == 0x01 {
+		protected = 1
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO creation_daily (day, ttl, password_protected, count) VALUES (?, ?, ?, 1)
+		ON CONFLICT (day, ttl, password_protected) DO UPDATE SET count = count + 1`, now.UTC().Format("2006-01-02"), ttl, protected); err != nil {
+		return err
+	}
 	return tx.commit(ctx)
 }
 
@@ -443,4 +458,116 @@ func (s *Store) ForgetDelivery(ctx context.Context, fileID []byte) error {
 		return err
 	}
 	return tx.commit(ctx)
+}
+
+// CreationCounts is an aggregate of created notes. It contains no note contents.
+type CreationCounts struct {
+	Total    int64
+	OneHour  int64
+	OneDay   int64
+	OneWeek  int64
+	Open     int64
+	Password int64
+}
+
+// CreationDay is the total created on one UTC day.
+type CreationDay struct {
+	Day   string
+	Total int64
+}
+
+// CreationStats reports creation totals. Days are UTC calendar days.
+// Days holds the 30 UTC days ending today, oldest first.
+type CreationStats struct {
+	Today       CreationCounts
+	SevenDays   CreationCounts
+	ThirtyDays  CreationCounts
+	Month       CreationCounts
+	Days        []CreationDay
+	ActiveNotes int64
+	ActiveBytes int64
+}
+
+// CreationStats reads aggregate counters and the live quota totals.
+// It does not read ciphertext, nonces, hashes, or sealed packages.
+func (s *Store) CreationStats(ctx context.Context) (CreationStats, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return CreationStats{}, err
+	}
+	defer tx.close()
+	instant := s.now()
+	now := instant.UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	monthStart := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.UTC)
+	windowStart := today.AddDate(0, 0, -29)
+	queryStart := windowStart
+	if monthStart.Before(queryStart) {
+		queryStart = monthStart
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT day, ttl, password_protected, count FROM creation_daily WHERE day >= ? AND day <= ?`, queryStart.Format("2006-01-02"), today.Format("2006-01-02"))
+	if err != nil {
+		return CreationStats{}, err
+	}
+	defer rows.Close()
+	var stats CreationStats
+	stats.Days = make([]CreationDay, 30)
+	byDay := make(map[string]*CreationDay, 30)
+	for i := range stats.Days {
+		day := windowStart.AddDate(0, 0, i)
+		stats.Days[i].Day = day.Format("2006-01-02")
+		byDay[stats.Days[i].Day] = &stats.Days[i]
+	}
+	sevenStart := today.AddDate(0, 0, -6).Format("2006-01-02")
+	thirtyStart := windowStart.Format("2006-01-02")
+	todayKey := today.Format("2006-01-02")
+	monthKey := monthStart.Format("2006-01-02")
+	for rows.Next() {
+		var day string
+		var ttl, protected, count int64
+		if err := rows.Scan(&day, &ttl, &protected, &count); err != nil {
+			return CreationStats{}, err
+		}
+		if day == todayKey {
+			addCounts(&stats.Today, ttl, protected, count)
+		}
+		if day >= sevenStart {
+			addCounts(&stats.SevenDays, ttl, protected, count)
+		}
+		if day >= thirtyStart {
+			addCounts(&stats.ThirtyDays, ttl, protected, count)
+		}
+		if day >= monthKey {
+			addCounts(&stats.Month, ttl, protected, count)
+		}
+		if bucket := byDay[day]; bucket != nil {
+			bucket.Total += count
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return CreationStats{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(length(ciphertext)), 0) FROM notes WHERE expires_at > ?`, instant.UnixNano()).Scan(&stats.ActiveNotes, &stats.ActiveBytes); err != nil {
+		return CreationStats{}, err
+	}
+	return stats, nil
+}
+
+func addCounts(dst *CreationCounts, ttl, protected, count int64) {
+	dst.Total += count
+	switch ttl {
+	case 3600:
+		dst.OneHour += count
+	case 86400:
+		dst.OneDay += count
+	case 604800:
+		dst.OneWeek += count
+	}
+	if protected == 1 {
+		dst.Password += count
+	} else {
+		dst.Open += count
+	}
 }

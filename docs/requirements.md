@@ -1,6 +1,6 @@
 # s4cred — Requirements and Application Design
 
-**Status:** Released as version 1.2.0. New notes use short links. A link carries text or one file.
+**Status:** Released as version 1.3.0. New notes use short links. A link carries text or one file. An optional operator dashboard counts created secrets without showing their contents.
 
 ## 1. Goal
 
@@ -79,9 +79,21 @@ Deletion occurs before the data is delivered and decrypted. A dropped connection
 - JavaScript and a browser supporting Web Crypto are required. HTTPS is required except on local `localhost`.
 - If clipboard access is unavailable, the user can manually select and copy the link or contents.
 
+### 4.5. Operator dashboard
+
+The public service stays unauthenticated. An optional operator dashboard is separate from note creation and reading.
+
+- The dashboard is enabled only when both `ADMIN_USERNAME` and `ADMIN_PASSWORD` are set. If both are empty, `/admin` and its subpaths return the same `404` as an unknown route. If only one is set, or the password is shorter than 16 characters, or either value is outside its length and character limits, the process refuses to start.
+- The username is 1 to 128 printable ASCII characters and cannot contain spaces. The password is 16 to 256 printable ASCII characters and may contain spaces. Neither value is stored in the database.
+- Login is a form at `/admin/login`. The comparison covers the username and the password and does not stop after the username. A wrong pair and a locked-out attempt return the same message. Five failed attempts from one direct TCP peer within 15 minutes are rejected until that window passes. The application does not trust forwarding headers for this limit. State-changing admin requests require the configured `Origin`, like note creation. Admin responses use `Referrer-Policy: same-origin`. Note pages stay `no-referrer`. A `no-referrer` document makes some browsers send `Origin: null` on a form post, which would reject every real login.
+- A successful login sets an `HttpOnly`, `SameSite=Strict` session cookie named `s4cred_admin` on path `/admin`. The cookie is `Secure` when `PUBLIC_ORIGIN` uses HTTPS. The session ends when the browser discards the cookie or the process restarts. Logout clears it.
+- The dashboard shows creation counts for today, the last 7 UTC days, the last 30 UTC days, and the current UTC month, split by the three lifetimes and by password protection. It also shows the number and ciphertext bytes of notes that are still unexpired. It has a per-day table for the last 30 UTC days. It does not list notes and does not reveal ciphertext, nonces, hashes, sealed packages, or identifiers.
+- Counts begin at deployment. Older notes are not reconstructed. A consumed or expired note stays in the creation counts. A rejected create does not.
+- The public pages do not link to the dashboard. The dashboard follows English and Polish, using `?lang=en` or `?lang=pl`, then a language cookie, then `Accept-Language`.
+
 ## 5. Out of Scope for the First Version
 
-- Accounts, login, listing notes, an administration panel, and history.
+- Accounts for note senders or recipients, public login, listing individual notes, and any history of note contents.
 - Multiple reads, editing, manual revocation, and note recovery.
 - HTML/Markdown formatting, email, and messaging integrations.
 - More than one file, a file plus text, inline preview, resumable uploads, and server-side keys.
@@ -113,6 +125,8 @@ The repository will include separate, clearly documented examples for Nginx, Tra
 - The `deliveries` table records a file after it is consumed and before cleanup removes the object. Its columns are `file_id` (primary key) and `delete_after`. `delete_after` is the store clock plus 180 seconds, written in the same transaction that deletes the note.
 
 The database does not store plaintext, passwords, unsealed encryption keys, raw read tokens, raw short codes, or complete links. Short-link rows store the sealed package from section 7.1. The server hashes the identifier received in a request for lookup; it does not need to store the original identifier persistently.
+
+`creation_daily` stores only aggregate creation counts. Its key is the UTC day (`YYYY-MM-DD`), the lifetime in seconds, and whether the link is password-protected (`0` or `1`). The value is a count. A successful insert increments that row in the same transaction. The dashboard queries this table and the live `count(*)` and `sum(length(ciphertext))` of unexpired notes. Those queries do not read ciphertext, nonces, hashes, or sealed packages.
 
 ### 6.3. Single-Use Semantics
 
@@ -174,7 +188,7 @@ For a 1,000,000-byte note, the AES-GCM ciphertext is 1,000,016 bytes, before bas
 - One application process handles concurrent requests with a single cleanup task; the database is on a named volume writable by the container user.
 - Database operations, including pool and SQLite lock waits, have a 10-second context deadline. The application has 120-second request-read and 120-second response-write timeouts; uninterruptible filesystem stalls and network failures after a commit can still prevent delivery.
 - Container and reverse proxy examples bind the application port to localhost by default rather than exposing it directly to the Internet.
-- Configuration includes at least the public origin, database path, active-note count limit, and active ciphertext byte limit. User secrets are not server environment variables.
+- Configuration includes at least the public origin, database path, active-note count limit, and active ciphertext byte limit. Note secrets are not server environment variables. The optional operator login is the pair `ADMIN_USERNAME` and `ADMIN_PASSWORD`.
 - Operational documentation covers container replacement, volume access and permissions, capacity monitoring, and failure consequences. A database backup can restore read notes and prolong ciphertext retention: database backups are not recommended for the first version.
 - The Nginx, Traefik, and Caddy examples explain how to adapt each configuration to the operator's domain, certificates, deployment topology, and trusted upstream proxies; no privileged Docker socket access is required by the examples.
 
@@ -199,3 +213,4 @@ For a 1,000,000-byte note, the AES-GCM ciphertext is 1,000,016 bytes, before bas
 17. A file larger than 33,554,432 bytes, an empty file, a name longer than 255 UTF-8 bytes, a foreign `Origin`, a malformed upload frame, and a file nonce equal to the metadata nonce are rejected. A file of exactly 33,554,432 bytes can be created and downloaded.
 18. A consume request for a file that does not set `accept_file` to true does not delete it. A later request with the valid read token and `accept_file` set to true delivers the file once.
 19. The Nginx, Traefik, and Caddy examples allow a body of 33,562,644 bytes only on `/api/files` and keep 1,400,000 bytes on other routes.
+20. With admin credentials unset, `/admin` is a `404`. With both credentials set, a wrong login does not create a session, and a correct login shows creation counts grouped by UTC day, lifetime, and password protection. The page contains no ciphertext, identifier, token, or sealed package. Consuming a note does not decrease the creation count. A failed create does not increase it. Unset or invalid admin configuration is rejected as described in section 4.5.

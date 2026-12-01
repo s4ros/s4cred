@@ -7,12 +7,15 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"html/template"
 	"io"
 	"io/fs"
 	"mime"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/s4ros/s4cred/internal/blob"
 	"github.com/s4ros/s4cred/internal/store"
@@ -30,14 +33,23 @@ const (
 )
 
 type Server struct {
-	store  *store.Store
-	blobs  *blob.Dir
-	origin string
-	assets fs.FS
+	store        *store.Store
+	blobs        *blob.Dir
+	origin       string
+	assets       fs.FS
+	adminUser    string
+	adminPass    string
+	secureCookie bool
+	now          func() time.Time
+	sessions     map[string]struct{}
+	sessionMu    sync.Mutex
+	failures     map[string][]time.Time
+	failureMu    sync.Mutex
+	adminTmpl    *template.Template
 }
 
-func New(notes *store.Store, blobs *blob.Dir, origin string, assets fs.FS) http.Handler {
-	return &Server{store: notes, blobs: blobs, origin: origin, assets: assets}
+func New(notes *store.Store, blobs *blob.Dir, origin string, assets fs.FS, admin AdminConfig) http.Handler {
+	return newServer(notes, blobs, origin, assets, admin)
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +58,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
+	if r.URL.Path == "/admin" || strings.HasPrefix(r.URL.Path, "/admin/") {
+		s.handleAdmin(w, r)
+		return
+	}
 	if r.Method == http.MethodPost && (r.URL.Path == "/api/files" || r.URL.Path == "/api/notes" || isConsumePath(r.URL.Path) || isMaterialPath(r.URL.Path)) {
 		if !s.allowOrigin(w, r) {
 			return

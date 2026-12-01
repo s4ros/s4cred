@@ -32,7 +32,7 @@ func TestEmbeddedApplicationOverHTTP(t *testing.T) {
 	defer blobs.Close()
 	server := httptest.NewUnstartedServer(nil)
 	origin := "http://" + server.Listener.Addr().String()
-	server.Config.Handler = httpapi.New(db, blobs, origin, web.Files)
+	server.Config.Handler = httpapi.New(db, blobs, origin, web.Files, httpapi.AdminConfig{})
 	server.Start()
 	defer server.Close()
 	client := server.Client()

@@ -6,14 +6,17 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type Config struct {
-	PublicOrigin string
-	DatabasePath string
-	ListenAddr   string
-	MaxNotes     int64
-	MaxBytes     int64
+	PublicOrigin  string
+	DatabasePath  string
+	ListenAddr    string
+	MaxNotes      int64
+	MaxBytes      int64
+	AdminUsername string
+	AdminPassword string
 }
 
 func Load() (Config, error) {
@@ -34,7 +37,31 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	c.AdminUsername = os.Getenv("ADMIN_USERNAME")
+	c.AdminPassword = os.Getenv("ADMIN_PASSWORD")
+	if c.AdminUsername == "" && c.AdminPassword == "" {
+		return c, nil
+	}
+	if !validAdmin(c.AdminUsername, 1, 128, false) {
+		return Config{}, errors.New("invalid ADMIN_USERNAME")
+	}
+	if !validAdmin(c.AdminPassword, 16, 256, true) {
+		return Config{}, errors.New("invalid ADMIN_PASSWORD")
+	}
 	return c, nil
+}
+
+func validAdmin(value string, min, max int, allowSpace bool) bool {
+	if len(value) < min || len(value) > max || !utf8.ValidString(value) {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if b > 0x7e || b < 0x20 || (b == ' ' && !allowSpace) {
+			return false
+		}
+	}
+	return true
 }
 
 func env(name, fallback string) string {
